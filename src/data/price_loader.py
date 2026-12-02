@@ -61,6 +61,7 @@ class SP500PricePipeline:
         train_ratio: float = 0.80,
         val_ratio: float = 0.10,
         test_ratio: float = 0.10,
+        target_mode: str = "price",
     ):
         self.csv_path = csv_path
         self.window_size = window_size
@@ -68,6 +69,7 @@ class SP500PricePipeline:
         self.train_ratio = train_ratio
         self.val_ratio = val_ratio
         self.test_ratio = test_ratio
+        self.target_mode = target_mode
 
         self.tickers: List[str] = []
         self.dates: pd.DatetimeIndex = None
@@ -117,38 +119,51 @@ class SP500PricePipeline:
         return self.A_global
 
     def _create_chunks(
-        self, data: np.ndarray, dates: np.ndarray
+        self,
+        x_data: np.ndarray,
+        dates: np.ndarray,
+        y_data: np.ndarray = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, np.ndarray]:
         """
         Generates contiguous rolling chunks of length T=64 and target t+1.
         x: (num_samples, 64, num_stocks)
         y: (num_samples, num_stocks)
         """
+        if y_data is None:
+            y_data = x_data
         x_list, y_list, target_dates = [], [], []
-        num_timesteps = len(data)
+        num_timesteps = len(x_data)
 
         for i in range(num_timesteps - self.window_size):
-            x_list.append(data[i : i + self.window_size])
-            y_list.append(data[i + self.window_size])
+            x_list.append(x_data[i : i + self.window_size])
+            y_list.append(y_data[i + self.window_size])
             target_dates.append(str(dates[i + self.window_size].date()))
 
         x_tensor = torch.tensor(np.array(x_list), dtype=torch.float32)
         y_tensor = torch.tensor(np.array(y_list), dtype=torch.float32)
         return x_tensor, y_tensor, np.array(target_dates)
 
-    def build_loaders(self) -> Dict[str, DataLoader]:
+    def build_loaders(self, shuffle_train: bool = False) -> Dict[str, DataLoader]:
         """
         Executes end-to-end normalization, chronological partitioning,
         and DataLoader generation.
         """
         df = self.load_raw_data()
         raw_values = df.values  # Shape: (T, N)
+        dates = self.dates
+
+        if self.target_mode == "log_return":
+            # Daily log returns: r_t = ln(P_t / P_{t-1})
+            safe_prices = np.maximum(raw_values, 1e-12)
+            raw_values = np.log(safe_prices[1:] / safe_prices[:-1])
+            dates = dates[1:]
+
         num_timesteps, num_stocks = raw_values.shape
 
         print(
-            f"Dataset Ingested: {num_timesteps} trading days across {num_stocks} stocks."
+            f"Dataset Ingested ({self.target_mode}): {num_timesteps} trading days across {num_stocks} stocks."
         )
-        print(f"Date Coverage: {self.dates[0].date()} to {self.dates[-1].date()}")
+        print(f"Date Coverage: {dates[0].date()} to {dates[-1].date()}")
 
         # Strict chronological 80 / 10 / 10 split indices
         train_end_idx = int(num_timesteps * self.train_ratio)
@@ -158,9 +173,9 @@ class SP500PricePipeline:
         val_raw = raw_values[train_end_idx:val_end_idx]
         test_raw = raw_values[val_end_idx:]
 
-        train_dates = self.dates[:train_end_idx]
-        val_dates = self.dates[train_end_idx:val_end_idx]
-        test_dates = self.dates[val_end_idx:]
+        train_dates = dates[:train_end_idx]
+        val_dates = dates[train_end_idx:val_end_idx]
+        test_dates = dates[val_end_idx:]
 
         # Compute static Global Pearson Correlation Matrix on train slice
         self.compute_global_correlation(train_raw)
@@ -174,20 +189,25 @@ class SP500PricePipeline:
         val_norm = (val_raw - self.means) / self.stds
         test_norm = (test_raw - self.means) / self.stds
 
+        # In log_return mode, predict raw next-day log returns r_{t+1}; in price mode, normalized levels
+        y_train_src = train_raw if self.target_mode == "log_return" else train_norm
+        y_val_src = val_raw if self.target_mode == "log_return" else val_norm
+        y_test_src = test_raw if self.target_mode == "log_return" else test_norm
+
         # Create 64-day temporal sequences
-        x_train, y_train, d_train = self._create_chunks(train_norm, train_dates)
-        x_val, y_val, d_val = self._create_chunks(val_norm, val_dates)
-        x_test, y_test, d_test = self._create_chunks(test_norm, test_dates)
+        x_train, y_train, d_train = self._create_chunks(train_norm, train_dates, y_train_src)
+        x_val, y_val, d_val = self._create_chunks(val_norm, val_dates, y_val_src)
+        x_test, y_test, d_test = self._create_chunks(test_norm, test_dates, y_test_src)
 
         # Wrap in PyTorch Datasets
         train_dataset = StockPriceDataset(x_train, y_train, d_train)
         val_dataset = StockPriceDataset(x_val, y_val, d_val)
         test_dataset = StockPriceDataset(x_test, y_test, d_test)
 
-        # Build DataLoaders (Shuffle=False to strictly preserve sequence order)
+        # Build DataLoaders
         loaders = {
             "train": DataLoader(
-                train_dataset, batch_size=self.batch_size, shuffle=False
+                train_dataset, batch_size=self.batch_size, shuffle=shuffle_train
             ),
             "val": DataLoader(
                 val_dataset, batch_size=self.batch_size, shuffle=False

@@ -54,20 +54,19 @@ class MultiheadDiffAttn(nn.Module):
         if adj_prior is None:
             return None
 
-        # Case 1: Sequence / list of priors per head, e.g. [A_global, A_own]
-        if isinstance(adj_prior, (list, tuple)):
-            prior = x.new_ones(1, self.num_heads, num_nodes, num_nodes)
-            for h_idx, p in enumerate(adj_prior):
-                if h_idx < self.num_heads and p is not None:
-                    prior[0, h_idx] = p.to(device=x.device, dtype=x.dtype)
-            return prior
-
-        # Case 2: Dictionary mapping head index to prior tensor, e.g. {0: A_global, 1: A_own}
-        if isinstance(adj_prior, dict):
-            prior = x.new_ones(1, self.num_heads, num_nodes, num_nodes)
-            for h_idx, p in adj_prior.items():
-                if h_idx < self.num_heads and p is not None:
-                    prior[0, h_idx] = p.to(device=x.device, dtype=x.dtype)
+        # Case 1 & 2: Sequence/list or dict mapping head index to prior tensor
+        if isinstance(adj_prior, (list, tuple, dict)):
+            items = enumerate(adj_prior) if isinstance(adj_prior, (list, tuple)) else adj_prior.items()
+            items = [(h, p) for h, p in items if h < self.num_heads and p is not None]
+            has_batch = any(p.dim() == 3 for _, p in items)
+            batch_dim = x.shape[0] if has_batch else 1
+            prior = x.new_ones(batch_dim, self.num_heads, num_nodes, num_nodes)
+            for h_idx, p in items:
+                p_cast = p.to(device=x.device, dtype=x.dtype)
+                if p_cast.dim() == 2:
+                    prior[:, h_idx] = p_cast.unsqueeze(0) if has_batch else p_cast
+                elif p_cast.dim() == 3:
+                    prior[:, h_idx] = p_cast
             return prior
 
         # Case 3: PyTorch Tensor

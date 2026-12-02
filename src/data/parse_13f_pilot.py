@@ -258,10 +258,16 @@ def build_ownership_overlap_graph():
     if cusip_col: read_cols.append(cusip_col)
 
     print(f"Parsing INFOTABLE with detected columns: {read_cols}")
-    
+
+    acc_total_value = {}
     chunk_list = []
     # Read in chunks for speed, low memory, and strict null safety
     for chunk in pd.read_csv(info_path, sep="\t", usecols=read_cols, chunksize=150000, low_memory=False):
+        if value_col and value_col in chunk.columns:
+            chunk_vals = pd.to_numeric(chunk[value_col], errors="coerce").fillna(0.0)
+            for acc, val in chunk_vals.groupby(chunk[acc_col]).sum().items():
+                acc_total_value[acc] = acc_total_value.get(acc, 0.0) + float(val)
+
         if issuer_col:
             # 1. Clean strings with strict fillna to eliminate float/NaN issues
             clean_titles = chunk[issuer_col].fillna("").astype(str).str.upper().str.strip()
@@ -296,9 +302,10 @@ def build_ownership_overlap_graph():
 
     df_info = pd.concat(chunk_list, ignore_index=True)
     if value_col and value_col in df_info.columns:
-        df_info["VALUE"] = pd.to_numeric(df_info[value_col], errors="coerce").fillna(0.0)
+        df_info["VALUE"] = pd.to_numeric(df_info["VALUE"], errors="coerce").fillna(0.0)
     else:
         df_info["VALUE"] = 1000.0
+    df_info["TOTAL_13F_AUM"] = df_info["ACCESSION_NUMBER"].map(acc_total_value).fillna(0.0)
 
     print(f"Matched {len(df_info)} equity holding records for S&P 500 universe.")
 
@@ -323,32 +330,40 @@ def build_ownership_overlap_graph():
         # Fallback if values are reported in single dollars rather than thousands
         df_active = df_merged.copy()
 
-    # Create Binary Holding Matrix: Rows = Institutions (CIK), Columns = Stocks (Ticker)
+    # 4c. Position concentration weighting: weight = VALUE / total_13f_aum
+    # Filters out closet-indexing beyond passive giants (positions < 1.0% of manager AUM)
+    df_active = df_active[df_active["TOTAL_13F_AUM"] > 0].copy()
+    df_active["CONCENTRATION"] = df_active["VALUE"] / df_active["TOTAL_13F_AUM"]
+    conc_threshold = 0.01  # 1.0% conviction threshold
+    df_active = df_active[df_active["CONCENTRATION"] >= conc_threshold].copy()
+
+    # Create Concentration-Weighted Holding Matrix: Rows = Institutions (CIK), Columns = Stocks (Ticker)
     pivoted = df_active.pivot_table(
         index="CIK",
         columns="ticker",
-        values="VALUE",
-        aggfunc="count",
-        fill_value=0,
+        values="CONCENTRATION",
+        aggfunc="sum",
+        fill_value=0.0,
     )
 
-    # Ensure all 472 tickers exist as columns
-    for ticker in tickers:
-        if ticker not in pivoted.columns:
-            pivoted[ticker] = 0
+    # Ensure all 472 tickers exist as columns in exact Step 1 order without fragmentation
+    pivoted = pivoted.reindex(columns=tickers, fill_value=0.0)
+    conc_weights = np.clip(pivoted.values.astype(np.float64), 0.0, 1.0)  # (Num_Managers, 472)
 
-    pivoted = pivoted[tickers]  # Exact match to Step 1 order
-    binary_holdings = (pivoted.values > 0).astype(float)  # (Num_Managers, 472)
+    num_managers = conc_weights.shape[0]
+    matched_stocks = (conc_weights.sum(axis=0) > 0).sum()
+    print(f"Extracted {num_managers} active managers (concentration >= {conc_threshold:.1%}) holding {matched_stocks}/{num_stocks} S&P 500 equities.")
 
-    num_managers = binary_holdings.shape[0]
-    matched_stocks = (binary_holdings.sum(axis=0) > 0).sum()
-    print(f"Extracted {num_managers} distinct institutional managers holding {matched_stocks}/{num_stocks} S&P 500 equities.")
-
-    # 5. Compute Pairwise Jaccard Similarity Matrix A_own (472 x 472)
-    intersection = np.dot(binary_holdings.T, binary_holdings)  # (472, 472)
-    holdings_per_stock = np.diag(intersection)
-
-    union = holdings_per_stock[:, None] + holdings_per_stock[None, :] - intersection
+    # 5. Compute Pairwise Concentration-Weighted Jaccard Similarity Matrix A_own (472 x 472)
+    # W_ij = sum_m min(w_{m,i}, w_{m,j}) / sum_m max(w_{m,i}, w_{m,j})
+    # Using min(a, b) = 0.5 * (a + b - |a - b|) or chunked pairwise computation for memory efficiency
+    n_stocks = conc_weights.shape[1]
+    intersection = np.zeros((n_stocks, n_stocks), dtype=np.float64)
+    union = np.zeros((n_stocks, n_stocks), dtype=np.float64)
+    for i in range(n_stocks):
+        w_i = conc_weights[:, i : i + 1]  # (M, 1)
+        intersection[i, :] = np.minimum(w_i, conc_weights).sum(axis=0)
+        union[i, :] = np.maximum(w_i, conc_weights).sum(axis=0)
 
     with np.errstate(divide="ignore", invalid="ignore"):
         jaccard_sim = np.where(union > 0, intersection / union, 0.0)
@@ -364,10 +379,12 @@ def build_ownership_overlap_graph():
     print(f"\nSuccessfully generated and saved A_own: {A_own_tensor.shape} -> {OUTPUT_MATRIX_PATH}")
 
     # 6. Sanity inspection for Milestone Report
+    off_diag = jaccard_sim[~np.eye(n_stocks, dtype=bool)]
     print("\n--- Pilot Ownership Matrix Sanity Inspection ---")
-    print(f"A_own Shape         : {A_own_tensor.shape}")
-    print(f"A_own Density (>0)  : {(A_own_tensor > 0.0).float().mean().item() * 100:.2f}%")
-    print(f"Min / Max Similarity: [{A_own_tensor.min():.4f}, {A_own_tensor.max():.4f}]")
+    print(f"A_own Shape              : {A_own_tensor.shape}")
+    print(f"A_own Density (>0)       : {(off_diag > 0.0).mean() * 100:.2f}%")
+    print(f"A_own High-Density (>0.5): {(off_diag > 0.5).mean() * 100:.2f}%")
+    print(f"Min / Max Similarity     : [{A_own_tensor.min():.4f}, {A_own_tensor.max():.4f}]")
 
     # Sample sub-matrix for Table 1 in Milestone report
     sample_symbols = [s for s in ["AAPL", "MSFT", "NVDA", "AMZN", "META"] if s in ticker_to_idx]
