@@ -12,31 +12,42 @@ The diagram below maps all project modules, external ingestion endpoints, filesy
 flowchart TD
     %% External Endpoints
     subgraph External ["External Data Sources"]
-        sec_edgar["SEC EDGAR Bulk Portal<br/>(01mar2024-31may2024_form13f.zip)"]
+        sec_edgar["SEC EDGAR Bulk Portal<br/>(2014–2024 Quarterly Form 13F ZIPs)"]
         sec_tickers["SEC Company Tickers API<br/>(company_tickers.json)"]
         remote_sp500["GitHub S&P 500 Historical Feed<br/>(sp500.csv)"]
+        cboe_vix["CBOE VIX History Feed<br/>(VIX_History.csv)"]
     end
 
     %% Data Directory Artifacts
     subgraph DataDir ["data/ Directory (Cache & Serialized Artifacts)"]
         sp500_csv[("data/sp500.csv<br/>(2,517 days × 472 stocks)")]
+        vix_csv[("data/vix.csv<br/>(Daily CBOE VIX)")]
         tickers_json[("data/company_tickers.json<br/>(CIK ↔ Ticker ↔ Title)")]
         sec_bulk_dir[("data/sec_13f_2024q1/<br/>(INFOTABLE.tsv & SUBMISSION.tsv)<br/>[Git-ignored cache ~300MB]")]
         a_own_pt[("data/A_own_pilot.pt<br/>(torch.Tensor 472 × 472)")]
+        a_own_q_pt[("data/A_own_quarterly.pt<br/>(42 quarters × 472 × 472)")]
     end
 
     %% src/data Subgraph
     subgraph SrcData ["src/data (Data Ingestion & Graph Construction)"]
         direction TB
         price_loader["price_loader.py<br/>• SP500PricePipeline<br/>• StockPriceDataset"]
-        parse_13f["parse_13f_pilot.py<br/>• download_and_extract_sec_data()<br/>• get_sec_ticker_mapping()<br/>• build_ownership_overlap_graph()"]
+        parse_13f["parse_13f_pilot.py<br/>• build_ownership_overlap_graph()"]
+        parse_multi["parse_13f_multi.py<br/>• build_multi_quarter_graphs()<br/>• align_priors_to_dates()"]
+        vix_loader["vix_loader.py<br/>• load_vix_series()<br/>• build_regime_masks()"]
     end
 
     %% src/models Subgraph
-    subgraph SrcModels ["src/models (Model Architecture & Testing)"]
+    subgraph SrcModels ["src/models (Model Architecture, Verification & Training)"]
         direction TB
         dgt_mod["dgt.py<br/>• MultiheadDiffAttn<br/>• DifferentialGraphTransformer"]
         forward_test["forward_test.py<br/>• run_forward_pass_verification()"]
+        train_mod["train.py<br/>• run_experiment()<br/>• compute_rank_ic() & diebold_mariano_test()"]
+    end
+
+    %% Results Artifacts
+    subgraph ResultsDir ["results/ Directory (Metrics & Predictions)"]
+        res_json[("results/ablation_results.json<br/>results/shuffled_own.json<br/>results/preds/*.npz")]
     end
 
     %% Root
@@ -49,22 +60,36 @@ flowchart TD
     price_loader -->|Saves local cache| sp500_csv
     sp500_csv -->|Loads daily prices| price_loader
 
+    cboe_vix -->|Downloads if absent| vix_loader
+    vix_loader -->|Caches VIX| vix_csv
+    vix_csv -->|Loads VIX regimes| vix_loader
+
     sec_tickers -->|Fetches company directory| parse_13f
     parse_13f -->|Caches metadata| tickers_json
     tickers_json -->|Resolves CIK ↔ Ticker| parse_13f
+    tickers_json -->|Resolves CIK ↔ Ticker| parse_multi
 
     sec_edgar -->|Extracts bulk TSVs| parse_13f
+    sec_edgar -->|Streams 42 quarters| parse_multi
     parse_13f -->|Unpacks raw tables| sec_bulk_dir
     sec_bulk_dir -->|Reads holdings & managers| parse_13f
 
     %% Cross-module dependencies
     price_loader -->|Provides S&P 500 tickers universe| parse_13f
-    parse_13f -->|Serializes Jaccard overlap graph| a_own_pt
+    price_loader -->|Provides S&P 500 tickers universe| parse_multi
+    parse_13f -->|Serializes pilot Jaccard graph| a_own_pt
+    parse_multi -->|Serializes 45-day-lagged bundle| a_own_q_pt
 
     %% Model flow
     price_loader -->|Yields batches X, y, A_global| forward_test
-    a_own_pt -->|Loads institutional prior A_own| forward_test
+    a_own_pt -->|Loads pilot prior A_own| forward_test
     dgt_mod -->|Instantiates DGT model| forward_test
+    price_loader -->|Yields log-returns & input_end_dates| train_mod
+    parse_multi -->|Aligns quarterly A_own_t| train_mod
+    a_own_q_pt -->|Loads 42-quarter priors| parse_multi
+    vix_loader -->|Supplies Normal/Stress masks| train_mod
+    dgt_mod -->|Instantiates DGT model| train_mod
+    train_mod -->|Saves metrics & preds| res_json
     main_py -.->|Optional Entrypoint| forward_test
 ```
 
@@ -96,6 +121,7 @@ classDiagram
         +torch.Tensor x
         +torch.Tensor y
         +np.ndarray dates
+        +np.ndarray input_end_dates
         +__len__() int
         +__getitem__(idx: int) Tuple~Tensor, Tensor, ndarray~
     }
@@ -108,6 +134,7 @@ classDiagram
         +float train_ratio
         +float val_ratio
         +float test_ratio
+        +str target_mode
         +List~str~ tickers
         +DatetimeIndex dates
         +ndarray means
@@ -115,8 +142,8 @@ classDiagram
         +Tensor A_global
         +load_raw_data() DataFrame
         +compute_global_correlation(train_prices: ndarray) Tensor
-        +_create_chunks(data: ndarray, dates: ndarray) Tuple~Tensor, Tensor, ndarray~
-        +build_loaders() Dict~str, DataLoader~
+        +_create_chunks(x_data: ndarray, dates: ndarray, y_data: ndarray) Tuple~Tensor, Tensor, ndarray, ndarray~
+        +build_loaders(shuffle_train: bool) Dict~str, DataLoader~
     }
     SP500PricePipeline ..> StockPriceDataset : creates
 
@@ -171,10 +198,40 @@ classDiagram
     %% Step 3 Verification Harness
     class ForwardTestModule {
         <<module: forward_test.py>>
-        +run_forward_pass_verification() None
+        +set_seed(seed: int) None
+        +run_forward_pass_verification(seed: int) None
     }
     ForwardTestModule ..> SP500PricePipeline : loads batches
     ForwardTestModule ..> DifferentialGraphTransformer : runs forward & backward
+
+    %% Step 4 Multi-Quarter 13F Module
+    class Parse13FMultiModule {
+        <<module: parse_13f_multi.py>>
+        +extract_quarter_matrix(target_dir, tickers, ...) tuple
+        +build_multi_quarter_graphs(start_date, end_date, conc_threshold) dict
+        +align_priors_to_dates(target_dates, quarterly_path, ...) Tuple~Tensor, List~int~~
+    }
+    Parse13FMultiModule ..> SP500PricePipeline : consumes tickers
+
+    %% Step 5 VIX & Training Modules
+    class VixLoaderModule {
+        <<module: vix_loader.py>>
+        +load_vix_series(vix_path: str) Series
+        +build_regime_masks(target_dates, sp500_csv, stress_threshold, allow_proxy_fallback) dict
+    }
+
+    class TrainModule {
+        <<module: train.py>>
+        +forward_arm(model, arm, x, a_global, a_own_batch) Tensor
+        +compute_rank_ic(preds, targets) dict
+        +diebold_mariano_test(preds_a, preds_b, targets) dict
+        +permute_priors(priors, seed) Tensor
+        +run_experiment(seeds, epochs, ...) None
+    }
+    TrainModule ..> SP500PricePipeline : loads log-returns
+    TrainModule ..> Parse13FMultiModule : aligns 45-day lagged priors
+    TrainModule ..> VixLoaderModule : slices stress regimes
+    TrainModule ..> DifferentialGraphTransformer : trains 5 arms + shuffled_own
 ```
 
 ---
@@ -219,7 +276,7 @@ flowchart TD
         sec_filter["Filter & Align to 472 Tickers<br/>1. Exclude Passive Indexers (Vanguard, BlackRock, SSGA, Geode, Northern Trust)<br/>2. Position Value ≥ $1M & Concentration ≥ 1.0% AUM"]
         binary_m["Concentration-Weighted Ownership Matrix W<br/>Shape: (5,706 active managers, 472 stocks)"]
 
-        a_own["Concentration-Weighted Jaccard Prior A_own<br/>A_ij = Σ min(w_i, w_j) / Σ max(w_i, w_j)<br/>Shape: (472, 472) | Density: 44.39% (0.00% > 0.5)<br/>★ Prior Topology for Head 1 ★"]
+        a_own["Concentration-Weighted Jaccard Prior A_own<br/>A_ij = Σ min(w_i, w_j) / Σ max(w_i, w_j)<br/>Shape: (472, 472) | Density: 44.39% (0.00% > 0.5)<br/>★ Prior Topology for Head 2 ★"]
 
         sec_raw --> sec_filter
         sec_filter --> binary_m
@@ -273,6 +330,31 @@ flowchart TD
     chunks ==>|2. Feeds Temporal Sequences X_t| input_x
     a_global ==>|3. Feeds Prior Topology to Head 1| head1
     a_own ==>|4. Feeds Prior Topology to Head 2| head2
+
+    %% ==========================================
+    %% STAGE 4: MULTI-QUARTER 45-DAY LAG ALIGNMENT
+    %% ==========================================
+    subgraph Stage4 ["STAGE 4: Multi-Quarter 13F Scaling & Lag Alignment (parse_13f_multi.py)"]
+        direction TB
+        q_bundle["A_own_quarterly.pt<br/>Shape: (42 quarters, 472, 472)<br/>effective_date = period_end + 45d"]
+        lag_lookup["align_priors_to_dates(input_end_dates)<br/>Selects latest q with effective_date ≤ t<br/>Yields batch A_own_t: (B=32, 472, 472)"]
+        q_bundle --> lag_lookup
+    end
+
+    %% ==========================================
+    %% STAGE 5: MULTI-SEED TRAINING & VIX SLICING
+    %% ==========================================
+    subgraph Stage5 ["STAGE 5: 5-Arm + Negative-Control Training & Evaluation (train.py & vix_loader.py)"]
+        direction TB
+        arms_eval["6 Arms × 3 Seeds (42, 43, 44) × 15 Epochs<br/>corr_only | own_only | temporal_only<br/>combined | unconstrained | shuffled_own"]
+        vix_slice["CBOE VIX Regime Slicing (data/vix.csv)<br/>Normal: VIX < 20 (168d) | Stress: VIX ≥ 20 (20d)"]
+        metrics_out["Metrics & Statistical Tests<br/>RMSE, MAE, Rank IC/ICIR, DM Tests<br/>→ ablation_results.json & preds/*.npz"]
+        arms_eval --> vix_slice
+        vix_slice --> metrics_out
+    end
+
+    lag_lookup ==>|5. Feeds Point-in-Time Batch Prior A_own_t| head2
+    pred_head ==>|6. Trains & Evaluates Log-Return Forecasts| arms_eval
 ```
 
 ---

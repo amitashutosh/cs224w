@@ -220,6 +220,12 @@ Run [src/models/train.py](src/models/train.py) (next-day log-return targets $r_{
 uv run python src/models/train.py --seeds 42 43 44 --epochs 15 --output results/ablation_results.json
 ```
 
+To reproduce the degree-preserving node-permuted negative control (`shuffled_own`):
+
+```bash
+uv run python src/models/train.py --arms shuffled_own --seeds 42 43 44 --epochs 15 --output results/shuffled_own.json
+```
+
 *(You can also run the submission-ready Colab notebook [notebooks/train_dgt_colab.ipynb](notebooks/train_dgt_colab.ipynb) with PyG `Data` diagnostics and 300 DPI Medium figures.)*
 
 ---
@@ -268,7 +274,7 @@ The concentration-weighted parsing of SEC Form 13F Q1 2024 institutional co-hold
 - **Key Takeaways:**
   - **Zero-Return Floor & `combined` vs. `corr_only`:** None of the trained arms beats the `zero_return` floor (`0.018113`) on overall RMSE; `combined`'s nominal RMSE edge over `corr_only` is driven by seed 44 and is non-significant on ensemble Diebold–Mariano (`p = 0.3946`).
   - **Seed-Consistent Ranking (`own_only`):** `own_only` achieves the strongest and only 3/3-seed-positive Rank IC (`+0.0180`, 3-seed ensemble `+0.0216`, more than double `corr_only` at `+0.0089`) and the lowest VIX stress-regime RMSE (`0.022237`, vs. `0.022242` for `zero_return`; `20` stress days, suggestive).
-  - **Negative Control (`shuffled_own`):** `shuffled_own` matches `own_only` nearly identically (Rank IC `+0.0178`, ensemble `+0.0212`; ensemble DM vs. `own_only`: `p = 0.3662` overall, `p = 0.6136` stress), showing that `own_only`'s gain over `corr_only` arises primarily from sparse post-softmax attention dampening rather than specific firm-pair co-holdings.
+  - **Negative Control (`shuffled_own`) & Spatial Branch Utility:** `shuffled_own` matches `own_only` nearly identically (Rank IC `+0.0178`, ensemble `+0.0212`; ensemble DM vs. `own_only`: `p = 0.3662` overall, `p = 0.6136` stress), showing that `own_only`'s gain over `corr_only` arises primarily from sparse post-softmax attention dampening rather than specific firm-pair co-holdings. Furthermore, pairwise ensemble DM tests against `temporal_only` show that *no* spatial arm significantly improves over bypassing the spatial layer altogether (`unconstrained`: `p = 0.3323`; `own_only`: `p = 0.2229`; `combined`: `p = 0.3323`).
   - **Static Correlation Noise:** At the ensemble level, `temporal_only` significantly beats `corr_only` (`p = 0.0392`).
 
 ---
@@ -328,6 +334,7 @@ cs224w/
 │   └── train_dgt_colab.ipynb # Submission-ready Colab notebook (PyG diagnostics & 300 DPI plots)
 ├── results/
 │   ├── ablation_results.json # 5-arm multi-seed + Zero-Return + Rank IC + DM results
+│   ├── shuffled_own.json     # Degree-preserving negative control results
 │   └── preds/               # Compressed per-seed test predictions (.npz)
 └── src/
     ├── data/
