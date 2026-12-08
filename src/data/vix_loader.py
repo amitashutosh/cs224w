@@ -19,11 +19,9 @@ VIX_CACHE_PATH = "data/vix.csv"
 
 
 def load_vix_series(vix_path: str = VIX_CACHE_PATH) -> pd.Series:
-    """Loads daily VIX close prices indexed by YYYY-MM-DD."""
+    """Loads daily VIX close prices indexed by YYYY-MM-DD using verified SSL."""
     if not os.path.exists(vix_path):
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
         req = urllib.request.Request(CBOE_VIX_URL, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
             raw = resp.read()
@@ -45,11 +43,12 @@ def build_regime_masks(
     target_dates: np.ndarray,
     sp500_csv: str = "data/sp500.csv",
     stress_threshold: float = 20.0,
+    allow_proxy_fallback: bool = False,
 ) -> Dict[str, np.ndarray]:
     """
     Returns boolean masks over target_dates for Normal vs Stress regimes.
-    Uses CBOE VIX (VIX >= stress_threshold) if available, otherwise top-quartile
-    21-day realized S&P 500 market volatility.
+    Uses CBOE VIX (VIX >= stress_threshold); raises by default if VIX is unavailable
+    unless allow_proxy_fallback=True is explicitly passed.
     """
     dates_str = [str(d) for d in target_dates]
     try:
@@ -61,6 +60,8 @@ def build_regime_masks(
         print(f"VIX regime slicing (threshold >= {stress_threshold}): {stress.sum()}/{len(stress)} stress days")
         return {"normal": ~stress, "stress": stress, "vix": vals}
     except Exception as e:
+        if not allow_proxy_fallback:
+            raise RuntimeError(f"CBOE VIX data unavailable ({e}) and allow_proxy_fallback=False.") from e
         print(f"VIX unavailable ({e}); using 21-day realized market volatility proxy (top 25% stress).")
         df_px = pd.read_csv(sp500_csv)
         df_px["Date"] = pd.to_datetime(df_px["Date"]).dt.strftime("%Y-%m-%d")

@@ -173,10 +173,10 @@ def run_experiment(
     a_global = pipeline.A_global.to(device)
     num_stocks = len(pipeline.tickers)
 
-    # Align quarterly A_own matrices with 45-day statutory lag
+    # Align quarterly A_own matrices strictly to window_end_date (t) with 45-day statutory lag
     def wrap_loader(split_name: str, shuffle: bool) -> Tuple[DataLoader, torch.Tensor, np.ndarray]:
         ds = base_loaders[split_name].dataset
-        priors, p_idx = align_priors_to_dates(ds.dates, num_stocks=num_stocks)
+        priors, p_idx = align_priors_to_dates(ds.input_end_dates, num_stocks=num_stocks)
         wrapped = TensorDataset(ds.x, ds.y, torch.tensor(p_idx, dtype=torch.long))
         return DataLoader(wrapped, batch_size=batch_size, shuffle=shuffle), priors, ds.dates
 

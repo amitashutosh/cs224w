@@ -34,10 +34,17 @@ class StockPriceDataset(Dataset):
       - dates: Target timestamps corresponding to prediction target y
     """
 
-    def __init__(self, x: torch.Tensor, y: torch.Tensor, dates: np.ndarray):
+    def __init__(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        dates: np.ndarray,
+        input_end_dates: np.ndarray = None,
+    ):
         self.x = x
         self.y = y
         self.dates = dates
+        self.input_end_dates = input_end_dates if input_end_dates is not None else dates
 
     def __len__(self) -> int:
         return self.x.shape[0]
@@ -45,6 +52,8 @@ class StockPriceDataset(Dataset):
     def __getitem__(
         self, idx: int
     ) -> Tuple[torch.Tensor, torch.Tensor, np.ndarray]:
+        # Returns target date (t+1) for 3-tuple DataLoader compatibility;
+        # causal prior lookups in train.py use self.input_end_dates (t).
         return self.x[idx], self.y[idx], self.dates[idx]
 
 
@@ -123,25 +132,25 @@ class SP500PricePipeline:
         x_data: np.ndarray,
         dates: np.ndarray,
         y_data: np.ndarray = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, np.ndarray]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, np.ndarray, np.ndarray]:
         """
         Generates contiguous rolling chunks of length T=64 and target t+1.
-        x: (num_samples, 64, num_stocks)
-        y: (num_samples, num_stocks)
+        Returns x, y, target_dates (t+1), and input_end_dates (t).
         """
         if y_data is None:
             y_data = x_data
-        x_list, y_list, target_dates = [], [], []
+        x_list, y_list, target_dates, input_end_dates = [], [], [], []
         num_timesteps = len(x_data)
 
         for i in range(num_timesteps - self.window_size):
             x_list.append(x_data[i : i + self.window_size])
             y_list.append(y_data[i + self.window_size])
+            input_end_dates.append(str(dates[i + self.window_size - 1].date()))
             target_dates.append(str(dates[i + self.window_size].date()))
 
         x_tensor = torch.tensor(np.array(x_list), dtype=torch.float32)
         y_tensor = torch.tensor(np.array(y_list), dtype=torch.float32)
-        return x_tensor, y_tensor, np.array(target_dates)
+        return x_tensor, y_tensor, np.array(target_dates), np.array(input_end_dates)
 
     def build_loaders(self, shuffle_train: bool = False) -> Dict[str, DataLoader]:
         """
@@ -195,14 +204,14 @@ class SP500PricePipeline:
         y_test_src = test_raw if self.target_mode == "log_return" else test_norm
 
         # Create 64-day temporal sequences
-        x_train, y_train, d_train = self._create_chunks(train_norm, train_dates, y_train_src)
-        x_val, y_val, d_val = self._create_chunks(val_norm, val_dates, y_val_src)
-        x_test, y_test, d_test = self._create_chunks(test_norm, test_dates, y_test_src)
+        x_train, y_train, d_train, in_d_train = self._create_chunks(train_norm, train_dates, y_train_src)
+        x_val, y_val, d_val, in_d_val = self._create_chunks(val_norm, val_dates, y_val_src)
+        x_test, y_test, d_test, in_d_test = self._create_chunks(test_norm, test_dates, y_test_src)
 
         # Wrap in PyTorch Datasets
-        train_dataset = StockPriceDataset(x_train, y_train, d_train)
-        val_dataset = StockPriceDataset(x_val, y_val, d_val)
-        test_dataset = StockPriceDataset(x_test, y_test, d_test)
+        train_dataset = StockPriceDataset(x_train, y_train, d_train, in_d_train)
+        val_dataset = StockPriceDataset(x_val, y_val, d_val, in_d_val)
+        test_dataset = StockPriceDataset(x_test, y_test, d_test, in_d_test)
 
         # Build DataLoaders
         loaders = {
