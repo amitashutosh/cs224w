@@ -38,7 +38,7 @@ This framework implements the **Differential Graph Transformer (DGT)** (adapted 
 
 1. **Dual-Prior Relational Topology:**
    - **Head 1: Macro Pearson Correlation Prior ($A^{\text{global}} \in \mathbb{R}^{472 \times 472}$):** Derived strictly from in-sample historical price correlations across 2,517 trading days.
-   - **Head 2: Institutional Co-Holding Prior ($A^{\text{own}} \in \mathbb{R}^{472 \times 472}$):** Derived from quarterly SEC Form 13F institutional holdings across 6,370 active managers (excluding passive indexers), measuring institutional co-investment via Jaccard similarity.
+   - **Head 2: Institutional Co-Holding Prior ($A^{\text{own}}_t \in \mathbb{R}^{472 \times 472}$):** Derived from 42 quarters of SEC Form 13F institutional holdings (45-day statutory lag, excluding passive indexers and $< 1.0\%$ AUM closet-indexing positions; `5,706` active managers in Q1 2024), measuring conviction-weighted Jaccard co-investment.
    - **Heads 3 & 4: Data-Driven Latent Interactions:** Unconstrained differential attention heads that learn dynamic spatial affinities directly from data.
 
 2. **Noise-Canceling Differential Graph Attention:**
@@ -62,7 +62,7 @@ flowchart LR
     end
 
     subgraph S2 ["Stage 2: 13F Ownership Graph"]
-        SEC["SEC Form 13F Bulk TSVs<br/>(851,250 holdings)"] --> Bip["Bipartite Manager Matrix<br/>(6,370 × 472)"]
+        SEC["SEC Form 13F Bulk TSVs<br/>(42 Quarters, 2014–2024)"] --> Bip["Concentration-Weighted Matrix<br/>(≥ 1.0% AUM, 45-Day Lag)"]
         Bip --> AO["Jaccard Overlap Prior<br/>A_own: (472, 472)"]
     end
 
@@ -170,9 +170,9 @@ uv run python src/data/parse_13f_pilot.py
 - **Actions performed:**
   1. Discovers and downloads the SEC EDGAR Form 13F Q1 2024 bulk data archive (`01mar2024-31may2024_form13f.zip`) and company ticker directory.
   2. Parses `SUBMISSION.tsv`, `COVERPAGE.tsv`, and `INFOTABLE.tsv`, filtering records down to the 472 S&P 500 constituent tickers.
-  3. Filters passive index noise: excludes mega passive indexers (Vanguard, BlackRock, SSGA, Geode, Northern Trust) and micro-positions ($< \$1\text{M}$ market value) to isolate active institutional management.
-  4. Constructs the bipartite manager-stock ownership matrix across 6,370 active managers and 851,250 equity records.
-  5. Computes the Jaccard similarity matrix $A^{\text{own}} \in \mathbb{R}^{472 \times 472}$ with diagonal self-loops ($A_{ii} = 1.0$).
+  3. Filters passive index noise: excludes mega passive indexers (Vanguard, BlackRock, SSGA, Geode, Northern Trust), micro-positions ($< \$1\text{M}$), and closet-indexing holdings ($< 1.0\%$ of manager total 13F AUM).
+  4. Constructs the concentration-weighted manager-stock matrix across 5,706 active managers (`439/472` stocks) in Q1 2024.
+  5. Computes the concentration-weighted Jaccard similarity matrix $A^{\text{own}} \in \mathbb{R}^{472 \times 472}$ (`44.39%` off-diagonal density, `0.00%` $>0.5$) with diagonal self-loops ($A_{ii} = 1.0$).
   6. Serializes the resulting tensor to `data/A_own_pilot.pt`.
 
 ---
@@ -200,6 +200,30 @@ uv run python src/models/forward_test.py
 
 ---
 
+### Step 4: Multi-Quarter 13F Scaling (2014–2024, 45-Day Lag)
+
+Run [src/data/parse_13f_multi.py](src/data/parse_13f_multi.py) to build the 42-quarter tensor bundle (`data/A_own_quarterly.pt`):
+
+```bash
+uv run python src/data/parse_13f_multi.py
+```
+
+- **Actions performed:** Discovers SEC Form 13F archives (2014–2024), applies passive-indexer + $\ge 1.0\%$ concentration filtering, and saves `[42, 472, 472]` matrices with `effective_date = period_end + 45 days` (`41` active quarters across `2014-10-31` to `2024-10-31`).
+
+---
+
+### Step 5: 5-Arm Multi-Seed Training & VIX Stress Evaluation
+
+Run [src/models/train.py](src/models/train.py) (next-day log-return targets $r_{t+1} = \ln(P_{t+1}/P_t)$, CBOE VIX stress slicing, Rank IC, and Diebold–Mariano tests):
+
+```bash
+uv run python src/models/train.py --seeds 42 43 44 --epochs 15 --output results/ablation_results.json
+```
+
+*(You can also run the submission-ready Colab notebook [notebooks/train_dgt_colab.ipynb](notebooks/train_dgt_colab.ipynb) with PyG `Data` diagnostics and 300 DPI Medium figures.)*
+
+---
+
 ## Verification Metrics & Expected Tensor Dimensions
 
 When running the pipeline verification (`src/models/forward_test.py`), confirm your environment matches the expected tensor dimensions and metrics below:
@@ -211,23 +235,34 @@ When running the pipeline verification (`src/models/forward_test.py`), confirm y
 | **Input Feature Chunk** | `sample_x` | `(32, 64, 472)` | `Batch=32`, `Lookback T=64`, `Stocks N=472` |
 | **Ground Truth Target** | `sample_y` | `(32, 472)` | `Batch=32`, `Target Price Vector N=472` |
 | **Price Correlation Prior** | `A_global` | `(472, 472)` | Symmetric Pearson correlation, range $[-0.942, 1.000]$ |
-| **Institutional 13F Prior** | `A_own` | `(472, 472)` | Jaccard co-holding overlap, non-zero density $88.04\%$ |
+| **Institutional 13F Prior** | `A_own` | `(472, 472)` | Concentration-weighted Jaccard overlap, density $44.39\%$ ($0.00\%$ $>0.5$) |
 | **Temporal Transformer State** | `h_final` | `(32, 472, 64)` | Final hidden state across lookback ($d=64$) |
 | **Differential Spatial Map** | `diff_attn` | `(32, 4, 472, 472)` | `(Batch, Heads=4, N=472, N=472)` |
 | **Model Forecast Output** | `y_hat` | `(32, 472)` | Predicted standardized price vector |
-| **Verification Loss & Gradients** | `loss` | `1.1222` | Initial sanity MSE loss (`seed=42`); valid gradients on all parameters |
+| **Verification Loss & Gradients** | `loss` | `1.1208` | Initial sanity MSE loss (`seed=42`); valid gradients on all parameters |
 
 ### Sample Institutional Overlap Sub-Matrix ($A^{\text{own}}$)
 
-The pilot parsing of SEC Form 13F Q1 2024 institutional co-holdings yields the following Jaccard similarity sub-matrix across mega-cap equities:
+The concentration-weighted parsing of SEC Form 13F Q1 2024 institutional co-holdings yields the following sub-matrix across mega-cap equities:
 
 | Ticker | AAPL | MSFT | NVDA | AMZN | META |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **AAPL** | **1.000** | 0.792 | 0.700 | 0.754 | 0.633 |
-| **MSFT** | 0.792 | **1.000** | 0.746 | 0.811 | 0.675 |
-| **NVDA** | 0.700 | 0.746 | **1.000** | 0.764 | 0.709 |
-| **AMZN** | 0.754 | 0.811 | 0.764 | **1.000** | 0.709 |
-| **META** | 0.633 | 0.675 | 0.709 | 0.709 | **1.000** |
+| **AAPL** | **1.000** | 0.409 | 0.260 | 0.288 | 0.135 |
+| **MSFT** | 0.409 | **1.000** | 0.274 | 0.346 | 0.166 |
+| **NVDA** | 0.260 | 0.274 | **1.000** | 0.291 | 0.199 |
+| **AMZN** | 0.288 | 0.346 | 0.291 | **1.000** | 0.253 |
+| **META** | 0.135 | 0.166 | 0.199 | 0.253 | **1.000** |
+
+### 5-Arm Multi-Seed Log-Return Results (`results/ablation_results.json`)
+
+| Ablation Arm | Overall RMSE (mean ± std) | Overall MAE | Normal RMSE (`VIX < 20`) | Stress RMSE (`VIX >= 20`) | Rank IC (ICIR) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `zero_return` ($\hat{r}=0$) | `0.018113` | `0.011782` | `0.017557` | `0.022242` | `--` |
+| `combined` (`{0: A_global, 1: A_own}`) | **`0.018149 ± 0.000025`** | **`0.011816`** | **`0.017580`** | `0.022368` | `-0.0140 (-0.0898)` |
+| `unconstrained` (`adj_prior=None`) | `0.018154 ± 0.000018` | `0.011824` | `0.017584` | `0.022376` | `+0.0026 (+0.0180)` |
+| `temporal_only` (`use_spatial=False`) | `0.018156 ± 0.000034` | `0.011833` | `0.017595` | `0.022322` | `+0.0095 (+0.0648)` |
+| `own_only` (`A_own_t`) | `0.018163 ± 0.000027` | `0.011867` | `0.017616` | **`0.022237`** | **`+0.0180 (+0.1243)`** |
+| `corr_only` (`A_global`) | `0.018185 ± 0.000049` | `0.011880` | `0.017635` | `0.022276` | `+0.0089 (+0.0645)` |
 
 ---
 
@@ -277,16 +312,26 @@ cs224w/
 ├── main.py                  # Minimal entrypoint script
 ├── data/                    # Data directory (cached inputs and generated priors)
 │   ├── sp500.csv            # 10-year daily price records (2,517 days × 472 stocks)
-│   ├── A_own_pilot.pt       # Serialized institutional ownership prior (472 × 472, ~890 KB)
-│   ├── company_tickers.json # SEC CIK ↔ Ticker ↔ Title metadata cache (~2.8 MB)
+│   ├── vix.csv              # Daily CBOE VIX history for stress-regime slicing
+│   ├── A_own_pilot.pt       # Q1 2024 concentration-weighted prior (472 × 472, ~871 KB)
+│   ├── A_own_quarterly.pt   # 42-quarter 13F bundle with 45-day statutory lag (~37 MB)
+│   ├── company_tickers.json # SEC CIK ↔ Ticker ↔ Title metadata cache (~995 KB)
 │   └── sec_13f_2024q1/      # [Git-ignored ~300 MB] Raw SEC Form 13F TSVs (auto-fetched via Step 2)
+├── notebooks/
+│   └── train_dgt_colab.ipynb # Submission-ready Colab notebook (PyG diagnostics & 300 DPI plots)
+├── results/
+│   ├── ablation_results.json # 5-arm multi-seed + Zero-Return + Rank IC + DM results
+│   └── preds/               # Compressed per-seed test predictions (.npz)
 └── src/
     ├── data/
-    │   ├── price_loader.py      # Stage 1: Price download, chunking, A_global prior
-    │   └── parse_13f_pilot.py   # Stage 2: SEC EDGAR 13F parsing & A_own prior
+    │   ├── price_loader.py      # Stage 1: Price/log-return ingestion, chunking, A_global
+    │   ├── parse_13f_pilot.py   # Stage 2: Q1 2024 SEC 13F parsing & concentration weighting
+    │   ├── parse_13f_multi.py   # Stage 4: 42-quarter 13F scaling & 45-day lag alignment
+    │   └── vix_loader.py        # CBOE VIX stress-regime loader
     └── models/
         ├── dgt.py               # MultiheadDiffAttn & DifferentialGraphTransformer
-        └── forward_test.py      # Stage 3: End-to-end forward/backward verification
+        ├── forward_test.py      # Stage 3: End-to-end 5-arm forward/backward verification
+        └── train.py             # Stage 5: 5-arm multi-seed training, Rank IC & DM evaluation
 ```
 
 ---

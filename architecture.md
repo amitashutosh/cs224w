@@ -216,10 +216,10 @@ flowchart TD
     subgraph Stage2 ["STAGE 2: Institutional Ownership Graph Construction (parse_13f_pilot.py)"]
         direction TB
         sec_raw["SEC Form 13F Bulk TSVs (Q1 2024)<br/>INFOTABLE.tsv & SUBMISSION.tsv<br/>851,250 equity records"]
-        sec_filter["Filter & Align to 472 Tickers<br/>1. Exclude Passive Indexers (Vanguard, BlackRock, SSGA, Geode, Northern Trust)<br/>2. Position Value Floor ≥ $1M"]
-        binary_m["Bipartite Binary Ownership Matrix M<br/>Shape: (6,370 managers, 472 stocks)"]
+        sec_filter["Filter & Align to 472 Tickers<br/>1. Exclude Passive Indexers (Vanguard, BlackRock, SSGA, Geode, Northern Trust)<br/>2. Position Value ≥ $1M & Concentration ≥ 1.0% AUM"]
+        binary_m["Concentration-Weighted Ownership Matrix W<br/>Shape: (5,706 active managers, 472 stocks)"]
 
-        a_own["Jaccard Co-Holding Overlap Prior A_own<br/>A_ij = |M_i ∩ M_j| / |M_i ∪ M_j|<br/>Shape: (472, 472) | Density: 88.04%<br/>★ Prior Topology for Head 2 ★"]
+        a_own["Concentration-Weighted Jaccard Prior A_own<br/>A_ij = Σ min(w_i, w_j) / Σ max(w_i, w_j)<br/>Shape: (472, 472) | Density: 44.39% (0.00% > 0.5)<br/>★ Prior Topology for Head 1 ★"]
 
         sec_raw --> sec_filter
         sec_filter --> binary_m
@@ -350,5 +350,7 @@ erDiagram
 | Step       | Script                                                                        | Input Files / Sources                                     | Core Function / Class                                  | Output Produced                                   | Verified Dimensions                                                       |
 | :--------- | :---------------------------------------------------------------------------- | :-------------------------------------------------------- | :----------------------------------------------------- | :------------------------------------------------ | :------------------------------------------------------------------------ |
 | **Step 1** | [price_loader.py](src/data/price_loader.py)                                   | `data/sp500.csv`                                          | `SP500PricePipeline`                                   | Train/Val/Test DataLoaders + $A^{\text{global}}$  | $X: [32, 64, 472]$<br/>$y: [32, 472]$<br/>$A^{\text{global}}: [472, 472]$ |
-| **Step 2** | [parse_13f_pilot.py](src/data/parse_13f_pilot.py)                             | SEC EDGAR Q1 bulk TSVs, `company_tickers.json`            | `build_ownership_overlap_graph()`                      | `data/A_own_pilot.pt` (Jaccard similarity matrix) | $A^{\text{own}}: [472, 472]$<br/>Active Managers: $6,370$<br/>Density: $88.04\%$ |
-| **Step 3** | [dgt.py](src/models/dgt.py)<br/>[forward_test.py](src/models/forward_test.py) | Step 1 DataLoaders, $A^{\text{global}}$, $A^{\text{own}}$ | `DifferentialGraphTransformer`<br/>`MultiheadDiffAttn` | End-to-end forward/backward gradient check        | Forward $\hat{y}: [32, 472]$<br/>Combined-prior $\hat{y}: [32, 472]$<br/>Backward MSE loss: $1.1222$ (`seed=42`) |
+| **Step 2** | [parse_13f_pilot.py](src/data/parse_13f_pilot.py)                             | SEC EDGAR Q1 bulk TSVs, `company_tickers.json`            | `build_ownership_overlap_graph()`                      | `data/A_own_pilot.pt` (Concentration-weighted Jaccard) | $A^{\text{own}}: [472, 472]$<br/>Active Managers: $5,706$<br/>Density: $44.39\%$ ($0.00\%$ $>0.5$) |
+| **Step 3** | [dgt.py](src/models/dgt.py)<br/>[forward_test.py](src/models/forward_test.py) | Step 1 DataLoaders, $A^{\text{global}}$, $A^{\text{own}}$ | `DifferentialGraphTransformer`<br/>`MultiheadDiffAttn` | End-to-end 5-arm forward/backward gradient check        | Forward $\hat{y}: [32, 472]$<br/>Combined-prior $\hat{y}: [32, 472]$<br/>Backward MSE loss: $1.1208$ (`seed=42`) |
+| **Step 4** | [parse_13f_multi.py](src/data/parse_13f_multi.py)                             | 42 SEC EDGAR quarterly archives (2014–2024)               | `build_multi_quarter_graphs()`<br/>`align_priors_to_dates()` | `data/A_own_quarterly.pt` (45-day statutory lag) | $[42, 472, 472]$ (`41` active quarters across 2014–2024) |
+| **Step 5** | [train.py](src/models/train.py)<br/>[vix_loader.py](src/data/vix_loader.py)   | Log-return DataLoaders, $A^{\text{global}}$, $A^{\text{own}}_t$, `data/vix.csv` | `run_experiment()`<br/>`compute_rank_ic()`<br/>`diebold_mariano_test()` | `results/ablation_results.json`<br/>`results/preds/*.npz` | 5 arms × 3 seeds (`42, 43, 44`), 188 test days (`20` stress days $\text{VIX} \ge 20$) |
