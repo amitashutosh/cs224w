@@ -262,13 +262,14 @@ The concentration-weighted parsing of SEC Form 13F Q1 2024 institutional co-hold
 | `unconstrained` (`adj_prior=None`) | `0.018154 ± 0.000018` | `0.011824` | `0.017584` | `0.022376` | `+0.0026 (+0.0180)` |
 | `temporal_only` (`use_spatial=False`) | `0.018156 ± 0.000034` | `0.011833` | `0.017595` | `0.022322` | `+0.0095 (+0.0648)` |
 | `own_only` (`A_own_t`) | `0.018163 ± 0.000027` | `0.011867` | `0.017616` | **`0.022237`** | **`+0.0180 (+0.1243)`** |
+| `shuffled_own` ($P A^{\text{own}}_t P^\top$ control) | `0.018164 ± 0.000027` | `0.011867` | `0.017616` | **`0.022237`** | `+0.0178 (+0.1242)` |
 | `corr_only` (`A_global`) | `0.018185 ± 0.000049` | `0.011880` | `0.017635` | `0.022276` | `+0.0089 (+0.0645)` |
 
 - **Key Takeaways:**
-  - **Zero-Return Floor & `combined` vs. `corr_only`:** None of the five trained arms beats the `zero_return` floor (`0.018113`) on overall RMSE; `combined`'s nominal RMSE edge over `corr_only` is driven by seed 44 and is non-significant on ensemble Diebold–Mariano (`p = 0.3946`).
+  - **Zero-Return Floor & `combined` vs. `corr_only`:** None of the trained arms beats the `zero_return` floor (`0.018113`) on overall RMSE; `combined`'s nominal RMSE edge over `corr_only` is driven by seed 44 and is non-significant on ensemble Diebold–Mariano (`p = 0.3946`).
   - **Seed-Consistent Ranking (`own_only`):** `own_only` achieves the strongest and only 3/3-seed-positive Rank IC (`+0.0180`, 3-seed ensemble `+0.0216`, more than double `corr_only` at `+0.0089`) and the lowest VIX stress-regime RMSE (`0.022237`, vs. `0.022242` for `zero_return`; `20` stress days, suggestive).
+  - **Negative Control (`shuffled_own`):** `shuffled_own` matches `own_only` nearly identically (Rank IC `+0.0178`, ensemble `+0.0212`; ensemble DM vs. `own_only`: `p = 0.3662` overall, `p = 0.6136` stress), showing that `own_only`'s gain over `corr_only` arises primarily from sparse post-softmax attention dampening rather than specific firm-pair co-holdings.
   - **Static Correlation Noise:** At the ensemble level, `temporal_only` significantly beats `corr_only` (`p = 0.0392`).
-  - **Optional Negative Control:** You can also run `--arms shuffled_own` (degree-preserving node-permuted $A^{\text{own}}_t$) via `src/models/train.py`.
 
 ---
 
