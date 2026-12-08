@@ -56,8 +56,13 @@ class MultiheadDiffAttn(nn.Module):
 
         # Case 1 & 2: Sequence/list or dict mapping head index to prior tensor
         if isinstance(adj_prior, (list, tuple, dict)):
-            items = enumerate(adj_prior) if isinstance(adj_prior, (list, tuple)) else adj_prior.items()
-            items = [(h, p) for h, p in items if h < self.num_heads and p is not None]
+            raw_items = enumerate(adj_prior) if isinstance(adj_prior, (list, tuple)) else adj_prior.items()
+            items = []
+            for h, p in raw_items:
+                if not (0 <= h < self.num_heads):
+                    raise IndexError(f"Head index {h} out of bounds for num_heads={self.num_heads}.")
+                if p is not None:
+                    items.append((h, p))
             has_batch = any(p.dim() == 3 for _, p in items)
             batch_dim = x.shape[0] if has_batch else 1
             prior = x.new_ones(batch_dim, self.num_heads, num_nodes, num_nodes)
@@ -75,12 +80,19 @@ class MultiheadDiffAttn(nn.Module):
             if p.dim() == 2:
                 # (N, N) -> broadcast to (1, 1, N, N) across all heads
                 return p.unsqueeze(0).unsqueeze(0)
-            if p.dim() == 3 and p.shape[0] == self.num_heads:
-                # (num_heads, N, N) -> (1, num_heads, N, N)
-                return p.unsqueeze(0)
             if p.dim() == 3:
-                # (Batch, N, N) -> (Batch, 1, N, N)
-                return p.unsqueeze(1)
+                if p.shape[0] == x.shape[0] and p.shape[0] == self.num_heads:
+                    raise ValueError(
+                        f"Ambiguous 3D adj_prior with leading dim {p.shape[0]} == batch_size == num_heads. "
+                        "Pass a 4D tensor (B, H, N, N) or dict {head_idx: tensor} to disambiguate."
+                    )
+                if p.shape[0] == x.shape[0]:
+                    # (Batch, N, N) -> (Batch, 1, N, N)
+                    return p.unsqueeze(1)
+                if p.shape[0] == self.num_heads:
+                    # (num_heads, N, N) -> (1, num_heads, N, N)
+                    return p.unsqueeze(0)
+                raise ValueError(f"Unexpected 3D adj_prior shape {tuple(p.shape)} for B={x.shape[0]}, H={self.num_heads}.")
             return p
 
         return None

@@ -66,7 +66,7 @@ def forward_arm(
 ) -> torch.Tensor:
     if arm == "corr_only":
         return model(x, adj_prior=a_global)
-    if arm == "own_only":
+    if arm in ("own_only", "shuffled_own"):
         return model(x, adj_prior=a_own_batch)
     if arm == "temporal_only":
         return model(x, use_spatial=False)
@@ -184,6 +184,12 @@ def run_experiment(
     val_loader, val_priors, _ = wrap_loader("val", shuffle=False)
     test_loader, test_priors, test_dates = wrap_loader("test", shuffle=False)
 
+    def permute_priors(priors: torch.Tensor, seed: int) -> torch.Tensor:
+        """Degree-preserving node-label permutation P A P^T for negative-control ablation."""
+        rng = torch.Generator().manual_seed(seed + 1000)
+        perm = torch.randperm(num_stocks, generator=rng)
+        return priors[:, perm, :][:, :, perm]
+
     regime = build_regime_masks(test_dates, stress_threshold=stress_threshold)
     normal_mask = regime["normal"]
     stress_mask = regime["stress"]
@@ -215,6 +221,9 @@ def run_experiment(
         print(f"\n=== Training Arm: {arm} ===", flush=True)
         for seed in seeds:
             set_seed(seed)
+            cur_train_priors = permute_priors(train_priors, seed) if arm == "shuffled_own" else train_priors
+            cur_val_priors = permute_priors(val_priors, seed) if arm == "shuffled_own" else val_priors
+            cur_test_priors = permute_priors(test_priors, seed) if arm == "shuffled_own" else test_priors
             model = DifferentialGraphTransformer(
                 num_stocks=num_stocks,
                 window_size=64,
@@ -235,7 +244,7 @@ def run_experiment(
                 n_batches = 0
                 for b_idx, (bx, by, bp_idx) in enumerate(train_loader, 1):
                     bx, by = bx.to(device), by.to(device)
-                    a_own_batch = train_priors[bp_idx].to(device)
+                    a_own_batch = cur_train_priors[bp_idx].to(device)
                     optimizer.zero_grad()
                     pred = forward_arm(model, arm, bx, a_global, a_own_batch)
                     loss = criterion(pred, by)
@@ -248,7 +257,7 @@ def run_experiment(
                         break
 
                 val_preds, val_targets = evaluate_predictions(
-                    model, arm, val_loader, val_priors, a_global, device
+                    model, arm, val_loader, cur_val_priors, a_global, device
                 )
                 val_rmse = compute_metrics(val_preds, val_targets)["rmse"]
                 if val_rmse < best_val_rmse:
@@ -264,7 +273,7 @@ def run_experiment(
                 model.load_state_dict(best_state)
 
             test_preds, test_targets = evaluate_predictions(
-                model, arm, test_loader, test_priors, a_global, device
+                model, arm, test_loader, cur_test_priors, a_global, device
             )
             seed_preds_cache[arm][seed] = test_preds
             np.savez_compressed(
