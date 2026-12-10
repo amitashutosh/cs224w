@@ -7,7 +7,8 @@
 
 A multi-relational graph deep learning framework for next-day stock price forecasting across the S&P 500 equity universe. This project combines temporal self-attention across historical trading windows with spatial **Differential Graph Attention (`MultiheadDiffAttn`)** conditioned simultaneously on macro price co-movement and institutional ownership networks.
 
-For comprehensive architectural specifications, UML class diagrams, and tensor flowcharts, see [architecture.md](architecture.md).
+For comprehensive architectural specifications, UML class diagrams, and tensor flowcharts, see [architecture.md](architecture.md).  
+For the full project write-up and interactive companion notebook, see the **[Medium Blog Post](https://medium.com/@amitashutosh/does-who-owns-your-stock-predict-what-itll-do-next-59f500070a6a)** and **[Google Colab Notebook](https://colab.research.google.com/drive/1RuhO7pbHUfh1yvx6UraR0-5HjiqJRcwI)**.
 
 ---
 
